@@ -1,7 +1,7 @@
 """CorpTravel ERP - basic prototype backend (FastAPI + SQLModel).
 SQLite by default; set DATABASE_URL=postgresql://... for PostgreSQL.
 """
-import hashlib, os, secrets
+import base64, hashlib, hmac, json, os, secrets
 from datetime import date, datetime
 from typing import Optional
 
@@ -12,10 +12,13 @@ from pydantic import BaseModel
 from sklearn.ensemble import GradientBoostingRegressor
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 
-engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///corptravel.db"))
+_db = os.getenv("DATABASE_URL") or ("sqlite:////tmp/corptravel.db" if os.getenv("VERCEL") else "sqlite:///corptravel.db")
+if _db.startswith("postgres://"):
+    _db = _db.replace("postgres://", "postgresql://", 1)
+engine = create_engine(_db, pool_pre_ping=True)
 app = FastAPI(title="CorpTravel ERP (prototype)")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-api_router = APIRouter(prefix="/api")
+api_router = APIRouter()
 
 
 # ---------------------------------------------------------------- models
@@ -112,7 +115,21 @@ class Leave(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------- auth
-TOKENS: dict[str, User] = {}
+SECRET = os.getenv("SECRET_KEY", "dev-secret-change-me").encode()
+
+def make_token(u):
+    payload = base64.urlsafe_b64encode(json.dumps({"u": u.username, "r": u.role, "e": u.employee_id}).encode()).decode()
+    return payload + "." + hmac.new(SECRET, payload.encode(), hashlib.sha256).hexdigest()
+
+def read_token(t):
+    try:
+        payload, sig = t.split(".")
+        if not hmac.compare_digest(sig, hmac.new(SECRET, payload.encode(), hashlib.sha256).hexdigest()):
+            return None
+        d = json.loads(base64.urlsafe_b64decode(payload))
+        return User(username=d["u"], password="", role=d["r"], employee_id=d["e"])
+    except Exception:
+        return None
 h = lambda s: hashlib.sha256(s.encode()).hexdigest()
 
 def get_session():
@@ -120,7 +137,7 @@ def get_session():
         yield s
 
 def current_user(authorization: str = Header(default="")) -> User:
-    u = TOKENS.get(authorization.replace("Bearer ", ""))
+    u = read_token(authorization.replace("Bearer ", ""))
     if not u:
         raise HTTPException(401, "Not logged in")
     return u
@@ -134,9 +151,7 @@ def login(d: LoginIn, s: Session = Depends(get_session)):
     u = s.exec(select(User).where(User.username == d.username, User.password == h(d.password))).first()
     if not u:
         raise HTTPException(401, "Wrong username or password")
-    t = secrets.token_hex(16)
-    TOKENS[t] = u
-    return {"token": t, "role": u.role, "username": u.username}
+    return {"token": make_token(u), "role": u.role, "username": u.username}
 
 
 # ---------------------------------------------------------------- BIS: generic CRUD with role checks
@@ -422,11 +437,11 @@ def chat(d: ChatIn, u: User = Depends(current_user), s: Session = Depends(get_se
     return {"reply": "Try: 'show pending approvals'.", "tool": None}
 
 
+app.include_router(api_router, prefix="/api")
 app.include_router(api_router)
 
 
 # ---------------------------------------------------------------- seed data
-@app.on_event("startup")
 def startup():
     SQLModel.metadata.create_all(engine)
     with Session(engine) as s:
@@ -450,3 +465,14 @@ def startup():
                    Document(title="IndiGo Vendor Agreement", category="vendor", role_access="ops,finance", content="Corporate fare discount 5 percent. Credit period 30 days.")])
         s.add_all([VendorPayment(vendor="IndiGo", amount=45000), Leave(staff_id=1, from_date="2026-12-24", to_date="2026-12-26", reason="Family")])
         s.commit()
+
+
+@app.get("/api/health")
+@app.get("/health")
+def health():
+    return {"ok": True, "db": engine.url.get_backend_name()}
+
+try:
+    startup()
+except Exception as e:
+    print("DB init failed:", repr(e))
