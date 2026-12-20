@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 
-const API = 'http://localhost:8000'
+const API = '/api'
 let TOKEN = ''
 const api = async (path, method = 'GET', body, form) => {
   const r = await fetch(API + path, {

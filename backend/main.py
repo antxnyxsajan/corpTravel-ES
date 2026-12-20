@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Optional
 
 import numpy as np
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sklearn.ensemble import GradientBoostingRegressor
@@ -15,6 +15,7 @@ from sqlmodel import Field, Session, SQLModel, create_engine, select
 engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///corptravel.db"))
 app = FastAPI(title="CorpTravel ERP (prototype)")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+api_router = APIRouter(prefix="/api")
 
 
 # ---------------------------------------------------------------- models
@@ -128,7 +129,7 @@ class LoginIn(BaseModel):
     username: str
     password: str
 
-@app.post("/auth/login")
+@api_router.post("/auth/login")
 def login(d: LoginIn, s: Session = Depends(get_session)):
     u = s.exec(select(User).where(User.username == d.username, User.password == h(d.password))).first()
     if not u:
@@ -160,7 +161,7 @@ def can(role, res, write=False):
     return role in WRITE[res] + READ_EXTRA.get(res, []) + ["management"]
 
 def register(res, M):
-    @app.get(f"/{res}", name=f"list_{res}")
+    @api_router.get(f"/{res}", name=f"list_{res}")
     def list_(u: User = Depends(current_user), s: Session = Depends(get_session)):
         if not can(u.role, res):
             raise HTTPException(403, "Role not allowed")
@@ -171,7 +172,7 @@ def register(res, M):
             rows = [r for r in rows if r.role_access == "all" or u.role in r.role_access.split(",") or u.role == "admin"]
         return rows
 
-    @app.post(f"/{res}", name=f"create_{res}")
+    @api_router.post(f"/{res}", name=f"create_{res}")
     def create_(item: M, u: User = Depends(current_user), s: Session = Depends(get_session)):
         if not can(u.role, res, True):
             raise HTTPException(403, "Role not allowed")
@@ -179,7 +180,7 @@ def register(res, M):
         s.add(item); s.commit(); s.refresh(item)
         return item
 
-    @app.put(f"/{res}/{{rid}}", name=f"update_{res}")
+    @api_router.put(f"/{res}/{{rid}}", name=f"update_{res}")
     def update_(rid: int, item: M, u: User = Depends(current_user), s: Session = Depends(get_session)):
         if not can(u.role, res, True):
             raise HTTPException(403, "Role not allowed")
@@ -191,7 +192,7 @@ def register(res, M):
         s.add(row); s.commit(); s.refresh(row)
         return row
 
-    @app.delete(f"/{res}/{{rid}}", name=f"delete_{res}")
+    @api_router.delete(f"/{res}/{{rid}}", name=f"delete_{res}")
     def delete_(rid: int, u: User = Depends(current_user), s: Session = Depends(get_session)):
         if not can(u.role, res, True):
             raise HTTPException(403, "Role not allowed")
@@ -206,7 +207,7 @@ for r, M in MODELS.items():
 
 
 # ---------------------------------------------------------------- workflow: approve -> book (human in the loop)
-@app.post("/trips/{tid}/approve")
+@api_router.post("/trips/{tid}/approve")
 def approve(tid: int, ok: bool = True, u: User = Depends(current_user), s: Session = Depends(get_session)):
     if u.role not in ("admin", "ops", "management"):
         raise HTTPException(403)
@@ -219,7 +220,7 @@ class BookIn(BaseModel):
     vendor: str
     fare: float
 
-@app.post("/trips/{tid}/book")
+@api_router.post("/trips/{tid}/book")
 def book(tid: int, d: BookIn, u: User = Depends(current_user), s: Session = Depends(get_session)):
     if u.role not in ("admin", "ops"):
         raise HTTPException(403)
@@ -253,7 +254,7 @@ def fare_model():
 def predict(route, adv, dow=2):
     return float(fare_model().predict([[RKEYS.index(route), adv, dow]])[0])
 
-@app.get("/analytics/fare-prediction")
+@api_router.get("/analytics/fare-prediction")
 def fare_prediction(route: str = "COK-DEL", u: User = Depends(current_user)):
     if route not in ROUTES:
         raise HTTPException(400, f"Route must be one of {RKEYS}")
@@ -261,7 +262,7 @@ def fare_prediction(route: str = "COK-DEL", u: User = Depends(current_user)):
     best = min(curve, key=lambda c: c["fare"])
     return {"route": route, "curve": curve, "best_time": f"Book about {best['days_ahead']} days before departure"}
 
-@app.get("/analytics/summary")
+@api_router.get("/analytics/summary")
 def summary(u: User = Depends(current_user), s: Session = Depends(get_session)):
     if u.role not in ("admin", "management", "ops", "finance"):
         raise HTTPException(403)
@@ -290,7 +291,7 @@ class DSSIn(BaseModel):
     w_time: float = 0.3
     w_duration: float = 0.2
 
-@app.post("/dss/recommend")
+@api_router.post("/dss/recommend")
 def recommend(d: DSSIn, u: User = Depends(current_user), s: Session = Depends(get_session)):
     emp = s.get(Employee, d.employee_id)
     pol = s.exec(select(Policy).where(Policy.client_id == emp.client_id)).first()
@@ -314,7 +315,7 @@ def recommend(d: DSSIn, u: User = Depends(current_user), s: Session = Depends(ge
 
 
 # ---------------------------------------------------------------- Knowledge management
-@app.post("/documents/upload")
+@api_router.post("/documents/upload")
 async def upload_doc(title: str = Form(...), category: str = Form("policy"), role_access: str = Form("all"),
                      file: UploadFile = File(...), u: User = Depends(current_user), s: Session = Depends(get_session)):
     if not can(u.role, "documents", True):
@@ -324,7 +325,7 @@ async def upload_doc(title: str = Form(...), category: str = Form("policy"), rol
     s.add(d); s.commit(); s.refresh(d)
     return d
 
-@app.get("/documents/search/{q}")
+@api_router.get("/documents/search/{q}")
 def search_docs(q: str, u: User = Depends(current_user), s: Session = Depends(get_session)):
     ql = q.lower()
     return [{"id": d.id, "title": d.title, "category": d.category,
@@ -339,7 +340,7 @@ class InvIn(BaseModel):
     client_id: int
     month: str  # YYYY-MM
 
-@app.post("/finance/generate-invoice")
+@api_router.post("/finance/generate-invoice")
 def gen_invoice(d: InvIn, u: User = Depends(current_user), s: Session = Depends(get_session)):
     if u.role not in ("admin", "finance"):
         raise HTTPException(403)
@@ -352,14 +353,14 @@ def gen_invoice(d: InvIn, u: User = Depends(current_user), s: Session = Depends(
     s.add(inv); s.commit(); s.refresh(inv)
     return inv
 
-@app.post("/finance/invoices/{iid}/mark-paid")
+@api_router.post("/finance/invoices/{iid}/mark-paid")
 def mark_paid(iid: int, u: User = Depends(current_user), s: Session = Depends(get_session)):
     if u.role not in ("admin", "finance"):
         raise HTTPException(403)
     i = s.get(Invoice, iid); i.status = "paid"; s.add(i); s.commit(); s.refresh(i)
     return i
 
-@app.get("/finance/profit")
+@api_router.get("/finance/profit")
 def profit(u: User = Depends(current_user), s: Session = Depends(get_session)):
     if u.role not in ("admin", "finance", "management"):
         raise HTTPException(403)
@@ -372,7 +373,7 @@ def profit(u: User = Depends(current_user), s: Session = Depends(get_session)):
 
 
 # ---------------------------------------------------------------- HRIS
-@app.post("/leaves/{lid}/decide")
+@api_router.post("/leaves/{lid}/decide")
 def decide_leave(lid: int, approve: bool = True, u: User = Depends(current_user), s: Session = Depends(get_session)):
     if u.role not in ("admin", "hr"):
         raise HTTPException(403)
@@ -400,7 +401,7 @@ class ChatIn(BaseModel):
     agent: str  # travel | ops
     message: str
 
-@app.post("/agent/chat")
+@api_router.post("/agent/chat")
 def chat(d: ChatIn, u: User = Depends(current_user), s: Session = Depends(get_session)):
     """Prototype: keyword router calling tools. Swap this function for a LangGraph agent + Amazon Bedrock LLM."""
     m = d.message.lower()
@@ -419,6 +420,9 @@ def chat(d: ChatIn, u: User = Depends(current_user), s: Session = Depends(get_se
         t = TOOLS["pending_approvals"](s, u)
         return {"reply": f"{len(t)} trip(s) awaiting approval: " + ", ".join(f"#{x['id']} {x['origin']}→{x['destination']}" for x in t), "tool": "pending_approvals"}
     return {"reply": "Try: 'show pending approvals'.", "tool": None}
+
+
+app.include_router(api_router)
 
 
 # ---------------------------------------------------------------- seed data
